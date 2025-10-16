@@ -82,13 +82,10 @@ TEMPLATES = [
 # Channels configuration
 ASGI_APPLICATION = 'chess_backend.asgi.application'
 
-# Redis as channel layer
+# In-memory channel layer for local development/testing (no Redis required)
 CHANNEL_LAYERS = {
     'default': {
-        'BACKEND': 'channels_redis.core.RedisChannelLayer',
-        'CONFIG': {
-            "hosts": [('127.0.0.1', 6379)],
-        },
+        'BACKEND': 'channels.layers.InMemoryChannelLayer',
     },
 }
 
@@ -105,7 +102,6 @@ DATABASES = {
         'PORT': '5432',
     }
 }
-
 
 # Password validation
 # https://docs.djangoproject.com/en/4.2/ref/settings/#auth-password-validators
