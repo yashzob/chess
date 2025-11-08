@@ -1,6 +1,9 @@
 import json
 from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.db import database_sync_to_async
+from channels.auth import get_user
+from django.contrib.auth import get_user_model
+from rest_framework_simplejwt.tokens import AccessToken
 from .models import Game, GameCredits, MatchHistory
 import chess
 
@@ -11,17 +14,20 @@ from channels.layers import get_channel_layer
 # Map user_id to channel_name for notification
 user_channel_map = {}
 
+print(f"Initial waiting_queue: {waiting_queue}")
+print(f"Initial user_channel_map: {user_channel_map}")
+
 class MatchmakingConsumer(AsyncWebsocketConsumer):
     async def connect(self):
-        # Allow anonymous users for local testing
         user = self.scope.get("user", None)
+        print(f"MatchmakingConsumer connect called. User: {user}")
         if user is None or getattr(user, 'is_anonymous', True):
-            # Assign a unique id for anonymous users (e.g., channel_name)
-            user_id = self.channel_name
-        else:
-            user_id = user.id
+            await self.close()
+            return
+        user_id = user.id
         user_channel_map[user_id] = self.channel_name
         self.matchmaking_user_id = user_id
+        print(f"User {user.username} (id: {user_id}) connected to matchmaking. Current queue: {waiting_queue}")
         await self.accept()
 
     async def disconnect(self, close_code):
@@ -35,13 +41,16 @@ class MatchmakingConsumer(AsyncWebsocketConsumer):
         data = json.loads(text_data)
         action = data.get("action")
         user_id = getattr(self, 'matchmaking_user_id', None)
+        print(waiting_queue)
         if action == "find_match":
+            print(f"User {user_id} sent find_match. Current queue: {waiting_queue}")
             if user_id in waiting_queue:
                 await self.send(json.dumps({"status": "already_waiting"}))
                 return
             if waiting_queue:
                 # Match found
                 opponent_id = waiting_queue.pop(0)
+                print(f"Match found between {user_id} and {opponent_id}")
                 game_id = await self.create_game(user_id, opponent_id)
                 # Notify both users
                 await self.send(json.dumps({"status": "matched", "game_id": game_id}))
@@ -52,8 +61,10 @@ class MatchmakingConsumer(AsyncWebsocketConsumer):
                         "type": "match.found",
                         "game_id": game_id
                     })
+                print(f"Game created with id {game_id}")
             else:
                 waiting_queue.append(user_id)
+                print(f"User {user_id} added to queue. Queue now: {waiting_queue}")
                 await self.send(json.dumps({"status": "waiting"}))
 
     async def match_found(self, event):
@@ -62,16 +73,10 @@ class MatchmakingConsumer(AsyncWebsocketConsumer):
 
     @database_sync_to_async
     def create_game(self, user1_id, user2_id):
-        # For anonymous users, create dummy users or use the first user in DB
         from django.contrib.auth import get_user_model
         User = get_user_model()
-        def get_user(uid):
-            try:
-                return User.objects.get(id=uid)
-            except:
-                return User.objects.first()
-        user1 = get_user(user1_id)
-        user2 = get_user(user2_id)
+        user1 = User.objects.get(id=user1_id)
+        user2 = User.objects.get(id=user2_id)
         game = Game.objects.create(player1=user1, player2=user2, status='active')
         return game.id
 
