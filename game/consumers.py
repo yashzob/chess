@@ -7,65 +7,68 @@ from rest_framework_simplejwt.tokens import AccessToken
 from .models import Game, GameCredits, MatchHistory
 import chess
 
-waiting_queue = []  # In-memory queue for matchmaking (usernames or user ids)
-
 from channels.layers import get_channel_layer
+import aioredis
+import os
 
-# Map user_id to channel_name for notification
-user_channel_map = {}
-
-print(f"Initial waiting_queue: {waiting_queue}")
-print(f"Initial user_channel_map: {user_channel_map}")
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 
 class MatchmakingConsumer(AsyncWebsocketConsumer):
     async def connect(self):
+        self.redis = await aioredis.create_redis_pool(REDIS_URL, decode_responses=True)
         user = self.scope.get("user", None)
-        print(f"MatchmakingConsumer connect called. User: {user}")
         if user is None or getattr(user, 'is_anonymous', True):
             await self.close()
             return
-        user_id = user.id
-        user_channel_map[user_id] = self.channel_name
-        self.matchmaking_user_id = user_id
-        print(f"User {user.username} (id: {user_id}) connected to matchmaking. Current queue: {waiting_queue}")
+        self.user_id = user.id
+        self.matchmaking_queue_key = "matchmaking_queue"
+        self.user_channel_map_key = "user_channel_map"
+        # Save user channel mapping in Redis hash for notifications
+        await self.redis.hset(self.user_channel_map_key, str(self.user_id), self.channel_name)
         await self.accept()
 
     async def disconnect(self, close_code):
-        user_id = getattr(self, 'matchmaking_user_id', None)
-        if user_id in waiting_queue:
-            waiting_queue.remove(user_id)
-        if user_id in user_channel_map:
-            del user_channel_map[user_id]
+        # Remove user from redis queue if present
+        await self.redis.lrem(self.matchmaking_queue_key, 0, str(self.user_id))
+        # Remove channel map entry
+        await self.redis.hdel(self.user_channel_map_key, str(self.user_id))
+        await self.redis.close()
 
     async def receive(self, text_data):
         data = json.loads(text_data)
         action = data.get("action")
-        user_id = getattr(self, 'matchmaking_user_id', None)
-        print(waiting_queue)
         if action == "find_match":
-            print(f"User {user_id} sent find_match. Current queue: {waiting_queue}")
-            if user_id in waiting_queue:
-                await self.send(json.dumps({"status": "already_waiting"}))
-                return
-            if waiting_queue:
-                # Match found
-                opponent_id = waiting_queue.pop(0)
-                print(f"Match found between {user_id} and {opponent_id}")
-                game_id = await self.create_game(user_id, opponent_id)
-                # Notify both users
-                await self.send(json.dumps({"status": "matched", "game_id": game_id}))
-                channel_layer = get_channel_layer()
-                opponent_channel = user_channel_map.get(opponent_id)
-                if opponent_channel:
-                    await channel_layer.send(opponent_channel, {
-                        "type": "match.found",
-                        "game_id": game_id
-                    })
-                print(f"Game created with id {game_id}")
-            else:
-                waiting_queue.append(user_id)
-                print(f"User {user_id} added to queue. Queue now: {waiting_queue}")
-                await self.send(json.dumps({"status": "waiting"}))
+            await self.find_match()
+
+    async def find_match(self):
+        user_id = str(self.user_id)
+        queue_key = self.matchmaking_queue_key
+        user_channel_map_key = self.user_channel_map_key
+        channel_layer = get_channel_layer()
+
+        # Check if user is already in queue
+        current_queue = await self.redis.lrange(queue_key, 0, -1)
+        if user_id in current_queue:
+            await self.send(json.dumps({"status": "already_waiting"}))
+            return
+
+        # Check if there is a waiting opponent in the queue
+        opponent_id = await self.redis.lpop(queue_key)
+        if opponent_id is None or opponent_id == user_id:
+            # No opponent, add self to queue
+            await self.redis.rpush(queue_key, user_id)
+            await self.send(json.dumps({"status": "waiting"}))
+        else:
+            # Match found: create game
+            game_id = await self.create_game(int(user_id), int(opponent_id))
+            await self.send(json.dumps({"status": "matched", "game_id": game_id}))
+            # Notify opponent
+            opponent_channel = await self.redis.hget(user_channel_map_key, opponent_id)
+            if opponent_channel:
+                await channel_layer.send(opponent_channel, {
+                    "type": "match.found",
+                    "game_id": game_id
+                })
 
     async def match_found(self, event):
         game_id = event["game_id"]
